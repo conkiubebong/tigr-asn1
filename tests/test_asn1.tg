@@ -1,0 +1,251 @@
+"""Known-answer and rejection tests for the asn1 package.
+
+Run: daomai run --path . tests/test_asn1.tg
+"""
+
+from asn1 import *
+
+class Tally:
+    def __init__(self):
+        self.failures = 0
+        self.checks = 0
+        self.stricter = 0
+
+T: Tally = Tally()
+
+def check(name: str, cond: bool) -> None:
+    T.checks = T.checks + 1
+    if not cond:
+        T.failures = T.failures + 1
+        print("FAIL " + name)
+
+def eq_hex(name: str, got: list[int], want: str) -> None:
+    h: str = hex_of(got)
+    if h != want:
+        print("  got  " + h)
+        print("  want " + want)
+    check(name, h == want)
+
+def rejects_tlv(name: str, hex_text: str) -> None:
+    data: list[int] = bytes_of_hex(hex_text)
+    ok: bool = False
+    try:
+        parse(data)
+    except Asn1Error as e:
+        ok = True
+    check(name, ok)
+
+def rejects_bits(name: str, hex_text: str) -> None:
+    data: list[int] = bytes_of_hex(hex_text)
+    ok: bool = False
+    try:
+        decode_bit_string(data, parse(data))
+    except Asn1Error as e:
+        ok = True
+    check(name, ok)
+
+def main() -> int:
+    # lengths
+    eq_hex("len 0", encode_length(0), "00")
+    eq_hex("len 127", encode_length(127), "7f")
+    eq_hex("len 128", encode_length(128), "8180")
+    eq_hex("len 255", encode_length(255), "81ff")
+    eq_hex("len 256", encode_length(256), "820100")
+    eq_hex("len 65536", encode_length(65536), "83010000")
+
+    # integers (X.690 8.3 and encoding/asn1 vectors)
+    eq_hex("int 0", encode_int(0), "020100")
+    eq_hex("int 127", encode_int(127), "02017f")
+    eq_hex("int 128", encode_int(128), "02020080")
+    eq_hex("int 256", encode_int(256), "02020100")
+    eq_hex("int -1", encode_int(-1), "0201ff")
+    eq_hex("int -128", encode_int(-128), "020180")
+    eq_hex("int -129", encode_int(-129), "0202ff7f")
+    eq_hex("int max", encode_int(9223372036854775807), "02087fffffffffffffff")
+    eq_hex("int min", encode_int(-9223372036854775807 - 1), "02088000000000000000")
+    vals: list[int] = [0, 1, 127, 128, 255, 256, 65535, -1, -127, -128, -129, -256, -32768, -32769, 9223372036854775807]
+    for v in vals:
+        enc: list[int] = encode_int(v)
+        t: Tlv = parse(enc)
+        check("int roundtrip " + str(v), decode_int(enc, t) == v)
+    min64: list[int] = encode_int(-9223372036854775807 - 1)
+    check("int roundtrip min", decode_int(min64, parse(min64)) == -9223372036854775807 - 1)
+    eq_hex("unsigned strip", encode_integer_unsigned([0, 0, 1]), "020101")
+    eq_hex("unsigned high bit", encode_integer_unsigned([0x80]), "02020080")
+    eq_hex("unsigned zero", encode_integer_unsigned([]), "020100")
+    big: list[int] = bytes_of_hex("00ff00112233445566778899aabbccddeeff")
+    bigenc: list[int] = encode_integer_unsigned(big)
+    check("unsigned big", hex_of(decode_integer_unsigned(bigenc, parse(bigenc))) == "ff00112233445566778899aabbccddeeff")
+
+    # booleans, null, octet string
+    eq_hex("bool true", encode_bool(True), "0101ff")
+    eq_hex("bool false", encode_bool(False), "010100")
+    eq_hex("null", encode_null(), "0500")
+    eq_hex("octets", encode_octet_string([1, 2, 3]), "0403010203")
+
+    # OIDs
+    eq_hex("oid rsa sha256", encode_oid("1.2.840.113549.1.1.11"), "06092a864886f70d01010b")
+    eq_hex("oid cn", encode_oid("2.5.4.3"), "0603550403")
+    eq_hex("oid ed25519", encode_oid("1.3.101.112"), "06032b6570")
+    eq_hex("oid 2.999.3", encode_oid("2.999.3"), "0603883703")
+    for o in ["1.2.840.113549.1.1.11", "2.5.4.3", "1.3.101.112", "2.999.3", "0.9.2342.19200300.100.1.25", "2.16.840.1.101.3.4.2.1"]:
+        e: list[int] = encode_oid(o)
+        check("oid roundtrip " + o, decode_oid(e, parse(e)) == o)
+
+    # bit strings
+    eq_hex("bits 0 unused", encode_bit_string([0xA5], 0), "030200a5")
+    eq_hex("bits 3 unused", encode_bit_string([0xA0], 5), "030205a0")
+    bs: list[int] = bytes_of_hex("030205a0")
+    b: BitString = decode_bit_string(bs, parse(bs))
+    check("bitstring length", b.bit_length() == 3)
+    check("bitstring bit0", b.bit(0))
+    check("bitstring bit1", not b.bit(1))
+    check("bitstring bit2", b.bit(2))
+    eq_hex("named bits", encode_bit_string_from_bits([True, False, True, False, False, False]), "030205a0")
+    eq_hex("named bits empty", encode_bit_string_from_bits([False, False]), "030100")
+    rejects_bits("bitstring padding nonzero", "030201ff")
+    rejects_bits("bitstring unused 8", "030208ff")
+    rejects_bits("bitstring empty padding", "030101")
+
+    # times
+    eq_hex("utctime 2023", encode_utc_time(1672531200), "170d3233303130313030303030305a")
+    eq_hex("generalized 2050", encode_generalized_time(2524608000), "180f32303530303130313030303030305a")
+    eq_hex("time picks generalized", encode_time(2524608000), "180f32303530303130313030303030305a")
+    eq_hex("time picks utc", encode_time(2524607999), "170d3439313233313233353935395a")
+    eq_hex("utctime 1999", encode_time(946684799), "170d3939313233313233353935395a")
+    for tt in [0, 1, 951782400, 1672531200, 1709210096, 2524607999, 2524608000, 4102444800, -1]:
+        enc2: list[int] = encode_generalized_time(tt)
+        check("generalized roundtrip " + str(tt), decode_time(enc2, parse(enc2)) == tt)
+    u: list[int] = bytes_of_hex("170d3530303130313030303030305a")
+    check("utctime 50 is 1950", decode_time(u, parse(u)) == -631152000)
+    u2: list[int] = bytes_of_hex("170d3439313233313233353935395a")
+    check("utctime 49 is 2049", decode_time(u2, parse(u2)) == 2524607999)
+    rejects_tlv("utctime no seconds", "170b3233303130313030305a")
+    bad: list[int] = bytes_of_hex("170d3233303233303030303030305a")
+    ok: bool = False
+    try:
+        decode_time(bad, parse(bad))
+    except Asn1Error as e2:
+        ok = True
+    check("utctime feb 30 rejected", ok)
+
+    # strings
+    eq_hex("utf8", encode_utf8_string("hé"), "0c0368c3a9")
+    eq_hex("printable", encode_printable_string("Ab 1"), "130441622031")
+    eq_hex("ia5", encode_ia5_string("a@b"), "1603614062")
+    eq_hex("bmp", encode_bmp_string("A€"), "1e04004120ac")
+    u8: list[int] = bytes_of_hex("0c0368c3a9")
+    check("utf8 decode", decode_string(u8, parse(u8)) == "hé")
+    bmp: list[int] = bytes_of_hex("1e04004120ac")
+    check("bmp decode", decode_string(bmp, parse(bmp)) == "A€")
+    t61: list[int] = bytes_of_hex("14026be9")
+    check("t61 latin1", decode_string(t61, parse(t61)) == "ké")
+    ok = False
+    try:
+        encode_printable_string("a*b")
+    except Asn1Error as e3:
+        ok = True
+    check("printable rejects asterisk", ok)
+    badutf: list[int] = bytes_of_hex("0c02c328")
+    ok = False
+    try:
+        decode_string(badutf, parse(badutf))
+    except Asn1Error as e4:
+        ok = True
+    check("invalid utf8 rejected", ok)
+    overlong: list[int] = bytes_of_hex("0c02c080")
+    ok = False
+    try:
+        decode_string(overlong, parse(overlong))
+    except Asn1Error as e5:
+        ok = True
+    check("overlong utf8 rejected", ok)
+
+    # constructed
+    seq: list[int] = encode_sequence([encode_int(1), encode_oid("2.5.4.3"), encode_null()])
+    eq_hex("sequence", seq, "300a020101060355040305" + "00")
+    st: Tlv = parse(seq)
+    kids: list[Tlv] = children(seq, st)
+    check("sequence children", len(kids) == 3)
+    check("child tags", kids[0].tag == TAG_INTEGER and kids[1].tag == TAG_OID and kids[2].tag == TAG_NULL)
+    eq_hex("set_of sorted", encode_set_of([encode_int(5), encode_int(1), encode_int(3)]), "3109020101020103020105")
+    eq_hex("set_of sorted by length", encode_set_of([encode_int(256), encode_int(2)]), "3107020102" + "02020100")
+    eq_hex("explicit", encode_explicit(0, encode_int(2)), "a003020102")
+    eq_hex("implicit", encode_implicit(1, False, [1, 2]), "81020102")
+    eq_hex("context_tag", [context_tag(3, True)], "a3")
+    big_body: list[int] = []
+    for i in range(300):
+        big_body.append(i % 256)
+    big_tlv: list[int] = encode_tlv(TAG_OCTET_STRING, big_body)
+    check("long form header", big_tlv[0] == 4 and big_tlv[1] == 0x82 and big_tlv[2] == 1 and big_tlv[3] == 44)
+    check("long form roundtrip", len(content(big_tlv, parse(big_tlv))) == 300)
+    outline: str = dump(seq)
+    check("dump", outline == "tag=0x30 len=10\n  tag=0x02 len=1 int 1\n  tag=0x06 len=3 oid 2.5.4.3\n  tag=0x05 len=0 null")
+
+    # rejections
+    rejects_tlv("empty", "")
+    rejects_tlv("truncated header", "30")
+    rejects_tlv("indefinite", "30800000")
+    rejects_tlv("non-minimal length", "04810101")
+    rejects_tlv("non-minimal length 2", "0482000101")
+    rejects_tlv("length beyond data", "040501")
+    rejects_tlv("trailing bytes", "04010100")
+    rejects_tlv("high tag", "1f010100")
+    rejects_tlv("reserved length", "04ff00")
+    int_bad: list[int] = bytes_of_hex("02020001")
+    ok = False
+    try:
+        decode_int(int_bad, parse(int_bad))
+    except Asn1Error as e6:
+        ok = True
+    check("non-minimal int rejected", ok)
+    ok = False
+    try:
+        int_bad = bytes_of_hex("0200")
+        decode_int(int_bad, parse(int_bad))
+    except Asn1Error as e7:
+        ok = True
+    check("empty int rejected", ok)
+    ok = False
+    try:
+        int_bad = bytes_of_hex("0209010000000000000000")
+        decode_int(int_bad, parse(int_bad))
+    except Asn1Error as e8:
+        ok = True
+    check("int overflow rejected", ok)
+    ok = False
+    try:
+        int_bad = bytes_of_hex("010101")
+        decode_bool(int_bad, parse(int_bad))
+    except Asn1Error as e9:
+        ok = True
+    check("bool 0x01 rejected", ok)
+    ok = False
+    try:
+        int_bad = bytes_of_hex("06032b8000")
+        decode_oid(int_bad, parse(int_bad))
+    except Asn1Error as e10:
+        ok = True
+    check("oid leading 0x80 rejected", ok)
+    ok = False
+    try:
+        int_bad = bytes_of_hex("06022b86")
+        decode_oid(int_bad, parse(int_bad))
+    except Asn1Error as e11:
+        ok = True
+    check("oid truncated arc rejected", ok)
+    ok = False
+    try:
+        encode_oid("3.1")
+    except Asn1Error as e12:
+        ok = True
+    check("oid first arc 3 rejected", ok)
+
+    print("asn1 tests: " + str(T.checks) + " checks, " + str(T.failures) + " failures")
+    if T.failures > 0:
+        return 1
+    return 0
+
+code: int = main()
+if code != 0:
+    raise ValueError("tests failed")

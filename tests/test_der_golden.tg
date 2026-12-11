@@ -1,0 +1,226 @@
+"""DER encode and decode against golden output of Go's encoding/asn1.
+
+Run from the repository root: daomai run --path . tests/test_der_golden.tg
+Regenerate the data with: go run tests/golden/gen_der.go tests/golden
+
+Encoding must match Go byte for byte. For decoding, Go and this package must
+give the same value, with these documented exceptions where this package is
+stricter and Go accepts: utctime and gentime (only the RFC 5280 "Z" form),
+bits (padding bits must be zero), and printable (Go also accepts '*' and '&').
+Accepting something Go rejects is always a failure, except for OBJECT IDENTIFIER arcs above 2^31-1, which Go refuses and this package reads (up to 2^55).
+"""
+
+import fs
+from asn1 import *
+
+class Tally:
+    def __init__(self):
+        self.failures = 0
+        self.checks = 0
+        self.stricter = 0
+
+T: Tally = Tally()
+
+def check(name: str, cond: bool) -> None:
+    T.checks = T.checks + 1
+    if not cond:
+        T.failures = T.failures + 1
+        print("FAIL " + name)
+
+def text_bytes(s: str) -> list[int]:
+    out: list[int] = []
+    for i in range(len(s)):
+        out.append(ord(s[i]))
+    return out
+
+def str_hex(s: str) -> str:
+    return hex_of(utf8_encode(s))
+
+def magnitude_text(b: list[int]) -> str:
+    """Sign and magnitude text of a two's complement byte list."""
+    neg: bool = b[0] >= 128
+    mag: list[int] = []
+    if neg:
+        carry: int = 1
+        i: int = len(b) - 1
+        tmp: list[int] = []
+        while i >= 0:
+            v: int = ((~b[i]) & 255) + carry
+            carry = v >> 8
+            tmp.append(v & 255)
+            i = i - 1
+        j: int = len(tmp) - 1
+        while j >= 0:
+            mag.append(tmp[j])
+            j = j - 1
+    else:
+        mag = b
+    s: int = 0
+    while s < len(mag) - 1 and mag[s] == 0:
+        s = s + 1
+    out: list[int] = []
+    while s < len(mag):
+        out.append(mag[s])
+        s = s + 1
+    if len(out) == 0:
+        out.append(0)
+    if neg:
+        return "-" + hex_of(out)
+    return hex_of(out)
+
+def decode_kind(kind: str, data: list[int]) -> str:
+    try:
+        t: Tlv = parse(data)
+        if (kind == "int" or kind == "bigint") and t.tag != TAG_INTEGER:
+            return "ERR"
+        if kind == "int":
+            return str(decode_int(data, t))
+        if kind == "bigint":
+            return magnitude_text(decode_integer_bytes(data, t))
+        if kind == "bool":
+            if decode_bool(data, t):
+                return "true"
+            return "false"
+        if kind == "oid":
+            return decode_oid(data, t)
+        if kind == "bits":
+            b: BitString = decode_bit_string(data, t)
+            return str(b.bit_length()) + ":" + hex_of(b.data)
+        if kind == "octets":
+            return hex_of(decode_octet_string(data, t))
+        if kind == "utf8":
+            if t.tag != TAG_UTF8_STRING:
+                return "ERR"
+            return str_hex(decode_string(data, t))
+        if kind == "printable":
+            if t.tag != TAG_PRINTABLE_STRING:
+                return "ERR"
+            return str_hex(decode_string(data, t))
+        if kind == "ia5":
+            if t.tag != TAG_IA5_STRING:
+                return "ERR"
+            return str_hex(decode_string(data, t))
+        if kind == "utctime":
+            if t.tag != TAG_UTC_TIME:
+                return "ERR"
+            return str(decode_time(data, t))
+        if kind == "gentime":
+            if t.tag != TAG_GENERALIZED_TIME:
+                return "ERR"
+            return str(decode_time(data, t))
+    except Asn1Error as e:
+        return "ERR"
+    return "ERR"
+
+def has_large_arc(oid: str) -> bool:
+    for a in oid.split("."):
+        if len(a) > 10 or (len(a) == 10 and a > "2147483647"):
+            return True
+    return False
+
+def can_be_stricter(kind: str) -> bool:
+    return kind == "utctime" or kind == "gentime" or kind == "bits" or kind == "printable"
+
+def split_lines(text: str) -> list[str]:
+    return text.replace("\r\n", "\n").split("\n")
+
+def encode_case(kind: str, arg: str) -> str:
+    if kind == "int":
+        if arg == "-9223372036854775808":
+            return hex_of(encode_int(-9223372036854775807 - 1))
+        return hex_of(encode_int(int(arg)))
+    if kind == "oid":
+        return hex_of(encode_oid(arg))
+    if kind == "utc":
+        return hex_of(encode_utc_time(int(arg)))
+    if kind == "gen":
+        return hex_of(encode_generalized_time(int(arg)))
+    if kind == "utf8":
+        return hex_of(encode_utf8_string(utf8_decode(bytes_of_hex(arg))))
+    if kind == "printable":
+        return hex_of(encode_printable_string(utf8_decode(bytes_of_hex(arg))))
+    if kind == "ia5":
+        return hex_of(encode_ia5_string(utf8_decode(bytes_of_hex(arg))))
+    if kind == "bits":
+        parts: list[str] = arg.split(":")
+        return hex_of(encode_bit_string_from_bytes_len(bytes_of_hex(parts[1]), int(parts[0])))
+    if kind == "bigint":
+        neg: bool = arg.startswith("-")
+        digits: str = arg
+        if neg:
+            digits = arg[1:]
+        mag: list[int] = bytes_of_hex(digits)
+        if not neg:
+            return hex_of(encode_integer_unsigned(mag))
+        # two's complement of -mag: invert and add one
+        out: list[int] = [255]
+        for b in mag:
+            out.append(255 - b)
+        k: int = len(out) - 1
+        while k >= 0:
+            out[k] = out[k] + 1
+            if out[k] == 256:
+                out[k] = 0
+                k = k - 1
+            else:
+                break
+        # minimise: drop a leading 0xff while the next byte keeps the sign
+        while len(out) > 1 and out[0] == 255 and out[1] >= 128:
+            out = out[1:]
+        return hex_of(encode_integer_raw(out))
+    if kind == "setint":
+        items: list[list[int]] = []
+        for p in arg.split(","):
+            items.append(encode_int(int(p)))
+        return hex_of(encode_set_of(items))
+    return "unknown"
+
+def encode_bit_string_from_bytes_len(data: list[int], bit_length: int) -> list[int]:
+    return encode_bit_string(data, len(data) * 8 - bit_length)
+
+def main() -> int:
+    wider: int = 0
+    n: int = 0
+    for line in split_lines(fs.read_text("tests/golden/der_encode.tsv")):
+        if line == "":
+            continue
+        cols: list[str] = line.split("\t")
+        got: str = encode_case(cols[0], cols[1])
+        if got != cols[2]:
+            print("  " + cols[0] + " " + cols[1] + " got " + got + " want " + cols[2])
+        check("encode " + cols[0] + " " + cols[1], got == cols[2])
+        n = n + 1
+    print("der encode cases: " + str(n))
+
+    m: int = 0
+    accepted: int = 0
+    for line2 in split_lines(fs.read_text("tests/golden/der_decode.tsv")):
+        if line2 == "":
+            continue
+        cols2: list[str] = line2.split("\t")
+        data: list[int] = bytes_of_hex(cols2[1])
+        mine: str = decode_kind(cols2[0], data)
+        want: str = cols2[2]
+        ok: bool = mine == want
+        if not ok and cols2[0] == "oid" and want == "ERR" and has_large_arc(mine):
+            ok = True
+            wider = wider + 1
+        if not ok and mine == "ERR" and can_be_stricter(cols2[0]):
+            ok = True
+            T.stricter = T.stricter + 1
+        if want != "ERR":
+            accepted = accepted + 1
+        if not ok:
+            print("  " + cols2[0] + " " + cols2[1] + " mine " + mine + " go " + want)
+        check("decode " + cols2[0] + " " + cols2[1], ok)
+        m = m + 1
+    print("der decode cases: " + str(m) + " (go accepts " + str(accepted) + ", this package stricter on " + str(T.stricter) + ", accepts OID arcs above 2^31-1 on " + str(wider) + ")")
+
+    print("der golden tests: " + str(T.checks) + " checks, " + str(T.failures) + " failures")
+    if T.failures > 0:
+        return 1
+    return 0
+
+code: int = main()
+if code != 0:
+    raise ValueError("tests failed")

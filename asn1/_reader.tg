@@ -1,0 +1,392 @@
+"""Strict DER reader (ITU-T X.690) over integer byte lists.
+
+Nothing is copied while walking a structure: `read_tlv` returns offsets into
+the caller's list and the typed decoders take that list plus a `Tlv`.
+Bytes in every list must be 0..255.
+"""
+
+from ._text import Asn1Error, utf8_decode, latin1_decode, utf16be_decode
+
+TAG_BOOLEAN: int = 0x01
+TAG_INTEGER: int = 0x02
+TAG_BIT_STRING: int = 0x03
+TAG_OCTET_STRING: int = 0x04
+TAG_NULL: int = 0x05
+TAG_OID: int = 0x06
+TAG_ENUMERATED: int = 0x0A
+TAG_UTF8_STRING: int = 0x0C
+TAG_NUMERIC_STRING: int = 0x12
+TAG_PRINTABLE_STRING: int = 0x13
+TAG_T61_STRING: int = 0x14
+TAG_IA5_STRING: int = 0x16
+TAG_UTC_TIME: int = 0x17
+TAG_GENERALIZED_TIME: int = 0x18
+TAG_VISIBLE_STRING: int = 0x1A
+TAG_BMP_STRING: int = 0x1E
+TAG_SEQUENCE: int = 0x30
+TAG_SET: int = 0x31
+
+def context_tag(number: int, constructed: bool) -> int:
+    """Identifier octet of a context-specific tag `number` (0..30)."""
+    t: int = 0x80 | number
+    if constructed:
+        t = t | 0x20
+    return t
+
+class Tlv:
+    """One parsed element: identifier octet `tag`, `start` of its header,
+    `body` (first content byte) and `end` (one past the last content byte)."""
+    def __init__(self, tag: int, start: int, body: int, end: int):
+        self.tag = tag
+        self.start = start
+        self.body = body
+        self.end = end
+
+def read_tlv(data: list[int], pos: int, end: int) -> Tlv:
+    """Read one element starting at `pos`, which must lie inside [pos, end).
+    Enforces DER: definite, minimal length; single-byte identifier (tag
+    numbers above 30 are rejected). Raises Asn1Error."""
+    if pos >= end:
+        raise Asn1Error("asn1: unexpected end of data")
+    tag: int = data[pos]
+    if (tag & 0x1F) == 0x1F:
+        raise Asn1Error("asn1: high tag numbers are not supported")
+    p: int = pos + 1
+    if p >= end:
+        raise Asn1Error("asn1: truncated length")
+    first: int = data[p]
+    p = p + 1
+    length: int = 0
+    if first < 0x80:
+        length = first
+    elif first == 0x80:
+        raise Asn1Error("asn1: indefinite length is not allowed in DER")
+    elif first == 0xFF:
+        raise Asn1Error("asn1: reserved length octet")
+    else:
+        count: int = first & 0x7F
+        if count > 4:
+            raise Asn1Error("asn1: length too large")
+        if p + count > end:
+            raise Asn1Error("asn1: truncated length")
+        if data[p] == 0:
+            raise Asn1Error("asn1: non-minimal length")
+        k: int = 0
+        while k < count:
+            length = length * 256 + data[p + k]
+            k = k + 1
+        if length < 0x80:
+            raise Asn1Error("asn1: non-minimal length")
+        p = p + count
+    if length > end - p:
+        raise Asn1Error("asn1: length exceeds available data")
+    return Tlv(tag, pos, p, p + length)
+
+def children(data: list[int], t: Tlv) -> list[Tlv]:
+    """All elements inside the constructed element `t` (SEQUENCE, SET or an
+    explicit context tag). Raises Asn1Error if `t` is primitive or its
+    content is not a whole number of elements."""
+    if (t.tag & 0x20) == 0:
+        raise Asn1Error("asn1: element is not constructed")
+    out: list[Tlv] = []
+    p: int = t.body
+    while p < t.end:
+        c: Tlv = read_tlv(data, p, t.end)
+        out.append(c)
+        p = c.end
+    return out
+
+def parse(data: list[int]) -> Tlv:
+    """Parse `data` as exactly one element with no trailing bytes."""
+    t: Tlv = read_tlv(data, 0, len(data))
+    if t.end != len(data):
+        raise Asn1Error("asn1: trailing data after element")
+    return t
+
+def content(data: list[int], t: Tlv) -> list[int]:
+    """Copy of the content octets of `t`."""
+    return data[t.body:t.end]
+
+def raw(data: list[int], t: Tlv) -> list[int]:
+    """Copy of the complete encoding (header and content) of `t`."""
+    return data[t.start:t.end]
+
+def expect(t: Tlv, tag: int) -> None:
+    """Raise Asn1Error unless `t` has identifier octet `tag`."""
+    if t.tag != tag:
+        raise Asn1Error("asn1: unexpected tag " + str(t.tag) + ", want " + str(tag))
+
+def decode_null(data: list[int], t: Tlv) -> None:
+    expect(t, TAG_NULL)
+    if t.end != t.body:
+        raise Asn1Error("asn1: NULL with content")
+
+def decode_bool(data: list[int], t: Tlv) -> bool:
+    """BOOLEAN: DER allows only 0x00 and 0xFF."""
+    expect(t, TAG_BOOLEAN)
+    if t.end - t.body != 1:
+        raise Asn1Error("asn1: invalid BOOLEAN length")
+    v: int = data[t.body]
+    if v == 0:
+        return False
+    if v == 0xFF:
+        return True
+    raise Asn1Error("asn1: invalid BOOLEAN value")
+
+def decode_integer_bytes(data: list[int], t: Tlv) -> list[int]:
+    """INTEGER content as two's complement big-endian bytes. Empty and
+    non-minimal encodings raise Asn1Error."""
+    if t.tag != TAG_INTEGER and t.tag != TAG_ENUMERATED:
+        raise Asn1Error("asn1: not an INTEGER")
+    n: int = t.end - t.body
+    if n == 0:
+        raise Asn1Error("asn1: empty INTEGER")
+    if n > 1:
+        b0: int = data[t.body]
+        b1: int = data[t.body + 1]
+        if (b0 == 0 and b1 < 0x80) or (b0 == 0xFF and b1 >= 0x80):
+            raise Asn1Error("asn1: non-minimal INTEGER")
+    return data[t.body:t.end]
+
+def integer_is_negative(data: list[int], t: Tlv) -> bool:
+    """True when the INTEGER's sign bit is set."""
+    return data[t.body] >= 0x80
+
+def decode_int(data: list[int], t: Tlv) -> int:
+    """INTEGER that fits a signed 64-bit int; larger values raise Asn1Error."""
+    b: list[int] = decode_integer_bytes(data, t)
+    n: int = len(b)
+    if n > 8:
+        raise Asn1Error("asn1: INTEGER too large for int")
+    v: int = b[0]
+    if v >= 0x80:
+        v = v - 256
+    i: int = 1
+    while i < n:
+        v = v * 256 + b[i]
+        i = i + 1
+    return v
+
+def decode_integer_unsigned(data: list[int], t: Tlv) -> list[int]:
+    """Magnitude bytes of a non-negative INTEGER without the leading zero
+    sign byte. Negative values raise Asn1Error."""
+    b: list[int] = decode_integer_bytes(data, t)
+    if b[0] >= 0x80:
+        raise Asn1Error("asn1: negative INTEGER")
+    if len(b) > 1 and b[0] == 0:
+        return b[1:]
+    return b
+
+def _arc_text(v: int) -> str:
+    return str(v)
+
+def decode_oid(data: list[int], t: Tlv) -> str:
+    """OBJECT IDENTIFIER as dotted decimal text such as "2.5.4.3"."""
+    expect(t, TAG_OID)
+    if t.end == t.body:
+        raise Asn1Error("asn1: empty OBJECT IDENTIFIER")
+    arcs: list[str] = []
+    acc: int = 0
+    in_arc: bool = False
+    first: bool = True
+    i: int = t.body
+    while i < t.end:
+        b: int = data[i]
+        if not in_arc and b == 0x80:
+            raise Asn1Error("asn1: non-minimal OBJECT IDENTIFIER arc")
+        if acc >= (1 << 55):
+            raise Asn1Error("asn1: OBJECT IDENTIFIER arc too large")
+        acc = (acc << 7) | (b & 0x7F)
+        in_arc = True
+        if (b & 0x80) == 0:
+            if first:
+                if acc < 40:
+                    arcs.append("0")
+                    arcs.append(_arc_text(acc))
+                elif acc < 80:
+                    arcs.append("1")
+                    arcs.append(_arc_text(acc - 40))
+                else:
+                    arcs.append("2")
+                    arcs.append(_arc_text(acc - 80))
+                first = False
+            else:
+                arcs.append(_arc_text(acc))
+            acc = 0
+            in_arc = False
+        i = i + 1
+    if in_arc:
+        raise Asn1Error("asn1: truncated OBJECT IDENTIFIER")
+    return ".".join(arcs)
+
+class BitString:
+    """BIT STRING value: `data` holds the octets and `unused` the count of
+    padding bits (0..7) at the end of the last octet."""
+    def __init__(self, data: list[int], unused: int):
+        self.data = data
+        self.unused = unused
+
+    def bit_length(self) -> int:
+        return len(self.data) * 8 - self.unused
+
+    def bit(self, index: int) -> bool:
+        """Bit `index` counting from the most significant bit of the first
+        octet; False beyond the end."""
+        if index < 0 or index >= self.bit_length():
+            return False
+        return ((self.data[index >> 3] >> (7 - (index & 7))) & 1) == 1
+
+def decode_bit_string(data: list[int], t: Tlv) -> BitString:
+    """BIT STRING. DER requires the padding bits to be zero; otherwise
+    Asn1Error is raised."""
+    expect(t, TAG_BIT_STRING)
+    n: int = t.end - t.body
+    if n == 0:
+        raise Asn1Error("asn1: empty BIT STRING")
+    unused: int = data[t.body]
+    if unused > 7:
+        raise Asn1Error("asn1: invalid BIT STRING padding")
+    if n == 1:
+        if unused != 0:
+            raise Asn1Error("asn1: invalid BIT STRING padding")
+        return BitString([], 0)
+    if unused != 0:
+        mask: int = (1 << unused) - 1
+        if (data[t.end - 1] & mask) != 0:
+            raise Asn1Error("asn1: non-zero BIT STRING padding bits")
+    return BitString(data[t.body + 1:t.end], unused)
+
+def decode_octet_string(data: list[int], t: Tlv) -> list[int]:
+    expect(t, TAG_OCTET_STRING)
+    return data[t.body:t.end]
+
+def is_string_tag(tag: int) -> bool:
+    return tag == TAG_UTF8_STRING or tag == TAG_PRINTABLE_STRING or tag == TAG_IA5_STRING or tag == TAG_T61_STRING or tag == TAG_VISIBLE_STRING or tag == TAG_NUMERIC_STRING or tag == TAG_BMP_STRING
+
+def decode_string(data: list[int], t: Tlv) -> str:
+    """Text of any supported string type. UTF8String is strict UTF-8;
+    PrintableString, IA5String, NumericString and VisibleString reject bytes
+    outside their alphabets; T61String is read as Latin-1; BMPString as
+    UTF-16BE. Other tags raise Asn1Error."""
+    tag: int = t.tag
+    body: list[int] = data[t.body:t.end]
+    if tag == TAG_UTF8_STRING:
+        return utf8_decode(body)
+    if tag == TAG_PRINTABLE_STRING:
+        for c in body:
+            if not _is_printable(c):
+                raise Asn1Error("asn1: invalid PrintableString character")
+        return latin1_decode(body)
+    if tag == TAG_IA5_STRING:
+        for c in body:
+            if c >= 0x80:
+                raise Asn1Error("asn1: invalid IA5String character")
+        return latin1_decode(body)
+    if tag == TAG_NUMERIC_STRING:
+        for c in body:
+            if c != 32 and (c < 48 or c > 57):
+                raise Asn1Error("asn1: invalid NumericString character")
+        return latin1_decode(body)
+    if tag == TAG_VISIBLE_STRING:
+        for c in body:
+            if c < 32 or c > 126:
+                raise Asn1Error("asn1: invalid VisibleString character")
+        return latin1_decode(body)
+    if tag == TAG_T61_STRING:
+        return latin1_decode(body)
+    if tag == TAG_BMP_STRING:
+        return utf16be_decode(body)
+    raise Asn1Error("asn1: not a string type")
+
+def _is_printable(c: int) -> bool:
+    """PrintableString alphabet: letters, digits, space and ' ( ) + , - . / : = ?"""
+    if c >= 65 and c <= 90:
+        return True
+    if c >= 97 and c <= 122:
+        return True
+    if c >= 48 and c <= 57:
+        return True
+    return c == 32 or c == 39 or c == 40 or c == 41 or c == 43 or c == 44 or c == 45 or c == 46 or c == 47 or c == 58 or c == 61 or c == 63
+
+def days_from_civil(year: int, month: int, day: int) -> int:
+    """Days since 1970-01-01 of a proleptic Gregorian date."""
+    y: int = year
+    if month <= 2:
+        y = y - 1
+    era: int = y // 400
+    yoe: int = y - era * 400
+    mp: int = (month + 9) % 12
+    doy: int = (153 * mp + 2) // 5 + day - 1
+    doe: int = yoe * 365 + yoe // 4 - yoe // 100 + doy
+    return era * 146097 + doe - 719468
+
+def civil_from_unix(t: int) -> list[int]:
+    """[year, month, day, hour, minute, second] (UTC) of Unix time `t`."""
+    days: int = t // 86400
+    rem: int = t - days * 86400
+    z: int = days + 719468
+    era: int = z // 146097
+    doe: int = z - era * 146097
+    yoe: int = (doe - doe // 1460 + doe // 36524 - doe // 146096) // 365
+    y: int = yoe + era * 400
+    doy: int = doe - (365 * yoe + yoe // 4 - yoe // 100)
+    mp: int = (5 * doy + 2) // 153
+    d: int = doy - (153 * mp + 2) // 5 + 1
+    m: int = mp + 3
+    if mp >= 10:
+        m = mp - 9
+    if m <= 2:
+        y = y + 1
+    return [y, m, d, rem // 3600, (rem % 3600) // 60, rem % 60]
+
+def _is_leap(y: int) -> bool:
+    return (y % 4 == 0 and y % 100 != 0) or y % 400 == 0
+
+def days_in_month(year: int, month: int) -> int:
+    if month == 2:
+        if _is_leap(year):
+            return 29
+        return 28
+    if month == 4 or month == 6 or month == 9 or month == 11:
+        return 30
+    return 31
+
+def unix_from_civil(year: int, month: int, day: int, hour: int, minute: int, second: int) -> int:
+    """Unix time of a UTC date and time. Raises Asn1Error for impossible
+    dates (month 1..12, day within the month, hour 0..23, minute and second
+    0..59)."""
+    if month < 1 or month > 12 or day < 1 or day > days_in_month(year, month):
+        raise Asn1Error("asn1: invalid date")
+    if hour < 0 or hour > 23 or minute < 0 or minute > 59 or second < 0 or second > 59:
+        raise Asn1Error("asn1: invalid time of day")
+    return days_from_civil(year, month, day) * 86400 + hour * 3600 + minute * 60 + second
+
+def _digits(data: list[int], pos: int, count: int) -> int:
+    v: int = 0
+    k: int = 0
+    while k < count:
+        c: int = data[pos + k]
+        if c < 48 or c > 57:
+            raise Asn1Error("asn1: invalid digit in time")
+        v = v * 10 + (c - 48)
+        k = k + 1
+    return v
+
+def decode_time(data: list[int], t: Tlv) -> int:
+    """UTCTime (YYMMDDHHMMSSZ, years 1950..2049) or GeneralizedTime
+    (YYYYMMDDHHMMSSZ) as Unix seconds. Only the RFC 5280 form is accepted:
+    seconds present, no fraction, UTC "Z" designator."""
+    n: int = t.end - t.body
+    if t.tag == TAG_UTC_TIME:
+        if n != 13 or data[t.end - 1] != 90:
+            raise Asn1Error("asn1: invalid UTCTime")
+        yy: int = _digits(data, t.body, 2)
+        year: int = 2000 + yy
+        if yy >= 50:
+            year = 1900 + yy
+        return unix_from_civil(year, _digits(data, t.body + 2, 2), _digits(data, t.body + 4, 2), _digits(data, t.body + 6, 2), _digits(data, t.body + 8, 2), _digits(data, t.body + 10, 2))
+    if t.tag == TAG_GENERALIZED_TIME:
+        if n != 15 or data[t.end - 1] != 90:
+            raise Asn1Error("asn1: invalid GeneralizedTime")
+        return unix_from_civil(_digits(data, t.body, 4), _digits(data, t.body + 4, 2), _digits(data, t.body + 6, 2), _digits(data, t.body + 8, 2), _digits(data, t.body + 10, 2), _digits(data, t.body + 12, 2))
+    raise Asn1Error("asn1: not a time type")

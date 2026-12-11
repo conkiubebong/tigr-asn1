@@ -1,0 +1,35 @@
+"""Lowercase hexadecimal helpers over integer byte lists (0..255)."""
+
+def hex_of(data: list[int]) -> str:
+    """Lowercase hex of `data`, two digits per byte."""
+    digits: str = "0123456789abcdef"
+    parts: list[str] = []
+    for b in data:
+        parts.append(digits[(b >> 4) & 15] + digits[b & 15])
+    return "".join(parts)
+
+def _nibble(c: str) -> int:
+    code: int = ord(c)
+    if code >= 48 and code <= 57:
+        return code - 48
+    if code >= 97 and code <= 102:
+        return code - 87
+    if code >= 65 and code <= 70:
+        return code - 55
+    return -1
+
+def bytes_of_hex(text: str) -> list[int]:
+    """Decode even-length hex (either case). Raises ValueError on bad input."""
+    n: int = len(text)
+    if n % 2 != 0:
+        raise ValueError("hex: odd length")
+    out: list[int] = []
+    i: int = 0
+    while i < n:
+        hi: int = _nibble(text[i])
+        lo: int = _nibble(text[i + 1])
+        if hi < 0 or lo < 0:
+            raise ValueError("hex: invalid digit")
+        out.append(hi * 16 + lo)
+        i = i + 2
+    return out

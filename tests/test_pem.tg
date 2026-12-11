@@ -1,0 +1,137 @@
+"""PEM tests against golden output of Go's encoding/pem.
+
+Run from the repository root: daomai run --path . tests/test_pem.tg
+tests/golden/pem_decode.tsv: input hex, TAB, Go's decoding summary.
+tests/golden/pem_encode.tsv: type, headers, data hex, Go's pem.Encode output hex.
+Regenerate with: go run tests/golden/gen_pem.go tests/golden
+"""
+
+import fs
+from asn1 import hex_of, bytes_of_hex
+from pem import *
+
+class Tally:
+    def __init__(self):
+        self.failures = 0
+        self.checks = 0
+        self.stricter = 0
+
+T: Tally = Tally()
+
+def check(name: str, cond: bool) -> None:
+    T.checks = T.checks + 1
+    if not cond:
+        T.failures = T.failures + 1
+        print("FAIL " + name)
+
+def text_hex(s: str) -> str:
+    codes: list[int] = []
+    for i in range(len(s)):
+        codes.append(ord(s[i]))
+    return hex_of(codes)
+
+def summarize(data: list[int]) -> str:
+    out: list[str] = []
+    pos: int = 0
+    while True:
+        r: Decoded = decode(data, pos)
+        if not r.found:
+            break
+        keys: list[str] = []
+        for k in r.block.header_keys:
+            keys.append(k)
+        sorted_keys: list[str] = []
+        for k in keys:
+            p: int = len(sorted_keys)
+            while p > 0 and k < sorted_keys[p - 1]:
+                p = p - 1
+            sorted_keys.insert(p, k)
+        hs: list[str] = []
+        for k in sorted_keys:
+            for i in range(len(r.block.header_keys)):
+                if r.block.header_keys[i] == k:
+                    hs.append(text_hex(k) + "=" + text_hex(r.block.header_values[i]))
+        out.append("B:" + text_hex(r.block.type) + "|" + "&".join(hs) + "|" + hex_of(r.block.data) + ";")
+        pos = r.rest
+    return "".join(out) + "R:" + str(len(data) - pos)
+
+def split_lines(text: str) -> list[str]:
+    return text.replace("\r\n", "\n").split("\n")
+
+def main() -> int:
+    lines: list[str] = split_lines(fs.read_text("tests/golden/pem_decode.tsv"))
+    n: int = 0
+    for line in lines:
+        if line == "":
+            continue
+        cols: list[str] = line.split("\t")
+        data: list[int] = bytes_of_hex(cols[0])
+        got: str = summarize(data)
+        if got != cols[1]:
+            print("  input " + cols[0])
+            print("  got   " + got)
+            print("  want  " + cols[1])
+        check("decode case " + str(n), got == cols[1])
+        n = n + 1
+    print("pem decode cases: " + str(n))
+
+    m: int = 0
+    for line2 in split_lines(fs.read_text("tests/golden/pem_encode.tsv")):
+        if line2 == "":
+            continue
+        cols2: list[str] = line2.split("\t")
+        keys2: list[str] = []
+        values2: list[str] = []
+        if cols2[1] != "":
+            for kv in cols2[1].split("&"):
+                parts: list[str] = kv.split("=")
+                keys2.append(parts[0])
+                values2.append(parts[1])
+        text: str = encode(Block(cols2[0], keys2, values2, bytes_of_hex(cols2[2])))
+        got2: str = text_hex(text)
+        if got2 != cols2[3]:
+            print("  got  " + got2)
+            print("  want " + cols2[3])
+        check("encode case " + str(m), got2 == cols2[3])
+        m = m + 1
+    print("pem encode cases: " + str(m))
+
+    # round trip and API
+    blob: list[int] = []
+    for i in range(200):
+        blob.append((i * 31 + 7) % 256)
+    text2: str = encode_data("CERTIFICATE", blob)
+    check("roundtrip", hex_of(decode_first_of_type(decode_text_codes(text2), "CERTIFICATE")) == hex_of(blob))
+    blocks: list[Block] = decode_all_text(text2 + text2)
+    check("decode_all_text", len(blocks) == 2)
+    check("base64 empty", base64_encode([]) == "")
+    check("base64 foobar", base64_encode([102, 111, 111, 98, 97, 114]) == "Zm9vYmFy")
+    check("base64 fooba", base64_encode([102, 111, 111, 98, 97]) == "Zm9vYmE=")
+    check("base64 decode", hex_of(base64_decode("Zm9vYg==")) == "666f6f62")
+    ok: bool = False
+    try:
+        decode_first_of_type(decode_text_codes(text2), "PRIVATE")
+    except PemError as e:
+        ok = True
+    check("missing type raises", ok)
+    ok = False
+    try:
+        encode(Block("X", ["a:b"], ["v"], []))
+    except PemError as e2:
+        ok = True
+    check("colon header raises", ok)
+
+    print("pem tests: " + str(T.checks) + " checks, " + str(T.failures) + " failures")
+    if T.failures > 0:
+        return 1
+    return 0
+
+def decode_text_codes(s: str) -> list[int]:
+    out: list[int] = []
+    for i in range(len(s)):
+        out.append(ord(s[i]))
+    return out
+
+code: int = main()
+if code != 0:
+    raise ValueError("tests failed")

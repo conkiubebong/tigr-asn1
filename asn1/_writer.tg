@@ -1,0 +1,276 @@
+"""DER writer: every function returns a complete encoding as a byte list."""
+
+from ._text import Asn1Error, utf8_encode, utf16be_encode
+from ._reader import TAG_BOOLEAN, TAG_INTEGER, TAG_BIT_STRING, TAG_OCTET_STRING, TAG_NULL, TAG_OID, TAG_UTF8_STRING, TAG_PRINTABLE_STRING, TAG_IA5_STRING, TAG_UTC_TIME, TAG_GENERALIZED_TIME, TAG_BMP_STRING, TAG_SEQUENCE, TAG_SET, civil_from_unix, _is_printable
+
+def concat(parts: list[list[int]]) -> list[int]:
+    """Concatenate byte lists in order."""
+    out: list[int] = []
+    for p in parts:
+        for b in p:
+            out.append(b)
+    return out
+
+def encode_length(n: int) -> list[int]:
+    """DER length octets of `n` (>= 0)."""
+    if n < 0:
+        raise Asn1Error("asn1: negative length")
+    if n < 0x80:
+        return [n]
+    digits: list[int] = []
+    v: int = n
+    while v > 0:
+        digits.append(v & 0xFF)
+        v = v >> 8
+    out: list[int] = [0x80 | len(digits)]
+    i: int = len(digits) - 1
+    while i >= 0:
+        out.append(digits[i])
+        i = i - 1
+    return out
+
+def encode_tlv(tag: int, body: list[int]) -> list[int]:
+    """Identifier octet `tag`, definite length, then `body`."""
+    out: list[int] = [tag]
+    for b in encode_length(len(body)):
+        out.append(b)
+    for b in body:
+        out.append(b)
+    return out
+
+def encode_bool(v: bool) -> list[int]:
+    if v:
+        return [TAG_BOOLEAN, 1, 0xFF]
+    return [TAG_BOOLEAN, 1, 0]
+
+def encode_null() -> list[int]:
+    return [TAG_NULL, 0]
+
+def encode_int(v: int) -> list[int]:
+    """INTEGER from a signed 64-bit value, minimal two's complement."""
+    body: list[int] = []
+    x: int = v
+    while True:
+        body.append(x & 0xFF)
+        x = x >> 8
+        last: int = body[len(body) - 1]
+        if (x == 0 and last < 0x80) or (x == -1 and last >= 0x80):
+            break
+    out: list[int] = []
+    i: int = len(body) - 1
+    while i >= 0:
+        out.append(body[i])
+        i = i - 1
+    return encode_tlv(TAG_INTEGER, out)
+
+def encode_integer_unsigned(magnitude: list[int]) -> list[int]:
+    """INTEGER from big-endian unsigned magnitude bytes; leading zeros are
+    dropped and a zero byte is added when the top bit would read as a sign."""
+    start: int = 0
+    n: int = len(magnitude)
+    while start < n - 1 and magnitude[start] == 0:
+        start = start + 1
+    body: list[int] = []
+    if n == 0:
+        body.append(0)
+    else:
+        if magnitude[start] >= 0x80:
+            body.append(0)
+        i: int = start
+        while i < n:
+            body.append(magnitude[i])
+            i = i + 1
+    return encode_tlv(TAG_INTEGER, body)
+
+def encode_integer_raw(twos_complement: list[int]) -> list[int]:
+    """INTEGER from already-encoded two's complement content bytes. Raises
+    Asn1Error if empty or not minimal."""
+    n: int = len(twos_complement)
+    if n == 0:
+        raise Asn1Error("asn1: empty INTEGER")
+    if n > 1:
+        b0: int = twos_complement[0]
+        b1: int = twos_complement[1]
+        if (b0 == 0 and b1 < 0x80) or (b0 == 0xFF and b1 >= 0x80):
+            raise Asn1Error("asn1: non-minimal INTEGER")
+    return encode_tlv(TAG_INTEGER, twos_complement)
+
+def _parse_arc(text: str) -> int:
+    if len(text) == 0 or len(text) > 15:
+        raise Asn1Error("asn1: invalid OID arc")
+    v: int = 0
+    for i in range(len(text)):
+        c: int = ord(text[i])
+        if c < 48 or c > 57:
+            raise Asn1Error("asn1: invalid OID arc")
+        v = v * 10 + (c - 48)
+    return v
+
+def _push_base128(out: list[int], v: int) -> None:
+    groups: list[int] = [v & 0x7F]
+    x: int = v >> 7
+    while x > 0:
+        groups.append((x & 0x7F) | 0x80)
+        x = x >> 7
+    i: int = len(groups) - 1
+    while i >= 0:
+        out.append(groups[i])
+        i = i - 1
+
+def encode_oid(dotted: str) -> list[int]:
+    """OBJECT IDENTIFIER from dotted decimal text. At least two arcs; the
+    first is 0..2 and, below 2, the second is 0..39."""
+    arcs: list[str] = dotted.split(".")
+    if len(arcs) < 2:
+        raise Asn1Error("asn1: OID needs at least two arcs")
+    a0: int = _parse_arc(arcs[0])
+    a1: int = _parse_arc(arcs[1])
+    if a0 > 2 or (a0 < 2 and a1 >= 40):
+        raise Asn1Error("asn1: invalid first OID arcs")
+    body: list[int] = []
+    _push_base128(body, a0 * 40 + a1)
+    i: int = 2
+    while i < len(arcs):
+        _push_base128(body, _parse_arc(arcs[i]))
+        i = i + 1
+    return encode_tlv(TAG_OID, body)
+
+def encode_bit_string(data: list[int], unused: int) -> list[int]:
+    """BIT STRING of `data` octets with `unused` (0..7) zero padding bits."""
+    if unused < 0 or unused > 7 or (len(data) == 0 and unused != 0):
+        raise Asn1Error("asn1: invalid BIT STRING padding")
+    if unused != 0 and (data[len(data) - 1] & ((1 << unused) - 1)) != 0:
+        raise Asn1Error("asn1: non-zero BIT STRING padding bits")
+    body: list[int] = [unused]
+    for b in data:
+        body.append(b)
+    return encode_tlv(TAG_BIT_STRING, body)
+
+def encode_bit_string_from_bits(bits: list[bool]) -> list[int]:
+    """BIT STRING from named bits (index 0 is the most significant bit).
+    As X.690 11.2.2 requires for named-bit lists, trailing 0 bits are
+    removed; an empty or all-zero list encodes as the empty BIT STRING."""
+    n: int = len(bits)
+    while n > 0 and not bits[n - 1]:
+        n = n - 1
+    octets: list[int] = []
+    for _ in range((n + 7) // 8):
+        octets.append(0)
+    for i in range(n):
+        if bits[i]:
+            octets[i >> 3] = octets[i >> 3] | (1 << (7 - (i & 7)))
+    unused: int = 0
+    if n > 0:
+        unused = (8 - n % 8) % 8
+    return encode_bit_string(octets, unused)
+
+def encode_octet_string(data: list[int]) -> list[int]:
+    return encode_tlv(TAG_OCTET_STRING, data)
+
+def encode_utf8_string(text: str) -> list[int]:
+    return encode_tlv(TAG_UTF8_STRING, utf8_encode(text))
+
+def encode_printable_string(text: str) -> list[int]:
+    """PrintableString; raises Asn1Error for characters outside its alphabet."""
+    body: list[int] = []
+    for i in range(len(text)):
+        c: int = ord(text[i])
+        if not _is_printable(c):
+            raise Asn1Error("asn1: invalid PrintableString character")
+        body.append(c)
+    return encode_tlv(TAG_PRINTABLE_STRING, body)
+
+def encode_ia5_string(text: str) -> list[int]:
+    """IA5String; raises Asn1Error for non-ASCII characters."""
+    body: list[int] = []
+    for i in range(len(text)):
+        c: int = ord(text[i])
+        if c >= 0x80:
+            raise Asn1Error("asn1: invalid IA5String character")
+        body.append(c)
+    return encode_tlv(TAG_IA5_STRING, body)
+
+def encode_bmp_string(text: str) -> list[int]:
+    return encode_tlv(TAG_BMP_STRING, utf16be_encode(text))
+
+def is_printable_text(text: str) -> bool:
+    """True when every character of `text` is in the PrintableString alphabet."""
+    for i in range(len(text)):
+        if not _is_printable(ord(text[i])):
+            return False
+    return True
+
+def _pad(v: int, width: int) -> list[int]:
+    out: list[int] = []
+    digits: list[int] = []
+    x: int = v
+    for _ in range(width):
+        digits.append(48 + x % 10)
+        x = x // 10
+    i: int = width - 1
+    while i >= 0:
+        out.append(digits[i])
+        i = i - 1
+    return out
+
+def encode_utc_time(t: int) -> list[int]:
+    """UTCTime of Unix time `t`; the year must be 1950..2049."""
+    c: list[int] = civil_from_unix(t)
+    if c[0] < 1950 or c[0] > 2049:
+        raise Asn1Error("asn1: year outside the UTCTime range")
+    body: list[int] = _pad(c[0] % 100, 2) + _pad(c[1], 2) + _pad(c[2], 2) + _pad(c[3], 2) + _pad(c[4], 2) + _pad(c[5], 2) + [90]
+    return encode_tlv(TAG_UTC_TIME, body)
+
+def encode_generalized_time(t: int) -> list[int]:
+    """GeneralizedTime of Unix time `t`; the year must be 0..9999."""
+    c: list[int] = civil_from_unix(t)
+    if c[0] < 0 or c[0] > 9999:
+        raise Asn1Error("asn1: year outside the GeneralizedTime range")
+    body: list[int] = _pad(c[0], 4) + _pad(c[1], 2) + _pad(c[2], 2) + _pad(c[3], 2) + _pad(c[4], 2) + _pad(c[5], 2) + [90]
+    return encode_tlv(TAG_GENERALIZED_TIME, body)
+
+def encode_time(t: int) -> list[int]:
+    """RFC 5280 Time: UTCTime for years up to 2049, else GeneralizedTime."""
+    c: list[int] = civil_from_unix(t)
+    if c[0] >= 1950 and c[0] <= 2049:
+        return encode_utc_time(t)
+    return encode_generalized_time(t)
+
+def encode_sequence(parts: list[list[int]]) -> list[int]:
+    """SEQUENCE whose content is the concatenation of the encoded `parts`."""
+    return encode_tlv(TAG_SEQUENCE, concat(parts))
+
+def encode_set(parts: list[list[int]]) -> list[int]:
+    """SET in the given order (use encode_set_of for DER SET OF)."""
+    return encode_tlv(TAG_SET, concat(parts))
+
+def _less(a: list[int], b: list[int]) -> bool:
+    n: int = len(a)
+    if len(b) < n:
+        n = len(b)
+    for i in range(n):
+        if a[i] != b[i]:
+            return a[i] < b[i]
+    return len(a) < len(b)
+
+def encode_set_of(parts: list[list[int]]) -> list[int]:
+    """SET OF with the elements sorted by encoding, as DER requires."""
+    sorted_parts: list[list[int]] = []
+    for p in parts:
+        pos: int = len(sorted_parts)
+        while pos > 0 and _less(p, sorted_parts[pos - 1]):
+            pos = pos - 1
+        sorted_parts.insert(pos, p)
+    return encode_tlv(TAG_SET, concat(sorted_parts))
+
+def encode_explicit(number: int, inner: list[int]) -> list[int]:
+    """[number] EXPLICIT: a constructed context tag wrapping the complete
+    encoding `inner`."""
+    return encode_tlv(0xA0 | number, inner)
+
+def encode_implicit(number: int, constructed: bool, body: list[int]) -> list[int]:
+    """[number] IMPLICIT: a context tag with content `body`."""
+    t: int = 0x80 | number
+    if constructed:
+        t = t | 0x20
+    return encode_tlv(t, body)

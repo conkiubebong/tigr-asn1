@@ -1,0 +1,44 @@
+"""Human readable outline of a DER structure, for debugging and tests."""
+
+from ._text import Asn1Error
+from ._hex import hex_of
+from ._reader import Tlv, read_tlv, children, decode_oid, decode_string, decode_int, decode_bool, is_string_tag, TAG_OID, TAG_INTEGER, TAG_BOOLEAN, TAG_NULL, TAG_OCTET_STRING, TAG_BIT_STRING, TAG_UTC_TIME, TAG_GENERALIZED_TIME
+
+def _dump_into(data: list[int], t: Tlv, depth: int, out: list[str]) -> None:
+    pad: str = " " * (depth * 2)
+    tag: int = t.tag
+    line: str = pad + "tag=0x" + hex_of([tag]) + " len=" + str(t.end - t.body)
+    if (tag & 0x20) != 0:
+        out.append(line)
+        for c in children(data, t):
+            _dump_into(data, c, depth + 1, out)
+        return
+    if tag == TAG_OID:
+        line = line + " oid " + decode_oid(data, t)
+    elif tag == TAG_BOOLEAN:
+        line = line + " bool " + str(decode_bool(data, t))
+    elif tag == TAG_NULL:
+        line = line + " null"
+    elif tag == TAG_INTEGER:
+        if t.end - t.body <= 8:
+            line = line + " int " + str(decode_int(data, t))
+        else:
+            line = line + " int 0x" + hex_of(data[t.body:t.end])
+    elif is_string_tag(tag):
+        line = line + " string " + decode_string(data, t)
+    elif tag == TAG_UTC_TIME or tag == TAG_GENERALIZED_TIME:
+        line = line + " time"
+    else:
+        line = line + " 0x" + hex_of(data[t.body:min(t.end, t.body + 32)])
+    out.append(line)
+
+def dump(data: list[int]) -> str:
+    """One line per element, indented by nesting depth. Raises Asn1Error on
+    malformed input."""
+    out: list[str] = []
+    p: int = 0
+    while p < len(data):
+        t: Tlv = read_tlv(data, p, len(data))
+        _dump_into(data, t, 0, out)
+        p = t.end
+    return "\n".join(out)

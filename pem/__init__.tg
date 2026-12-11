@@ -1,0 +1,10 @@
+"""PEM (RFC 7468 and the older RFC 1421 header form) encode and decode.
+
+The decoder follows Go's encoding/pem `Decode` rule for rule: it scans for
+the next block, tolerates text before and between blocks, ignores spaces and
+tabs inside the base64 body, accepts `\\r\\n` line ends, reads "Key: Value"
+headers and skips a damaged candidate to continue with the next one. The
+encoder writes 64 column lines like `pem.Encode`.
+"""
+
+from ._pem import PemError, Block, Decoded, decode, decode_text, decode_all, decode_all_text, decode_first_of_type, encode, encode_data, base64_encode, base64_decode

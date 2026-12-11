@@ -1,0 +1,127 @@
+"""UTF-8, UTF-16BE and Latin-1 conversion between byte lists and str."""
+
+class Asn1Error(Exception):
+    """Every decoding or encoding failure in this package raises Asn1Error."""
+    def __init__(self, msg: str):
+        super().__init__(msg)
+        self.msg = msg
+
+def utf8_encode(text: str) -> list[int]:
+    """UTF-8 bytes of `text` (one code point per str index)."""
+    out: list[int] = []
+    n: int = len(text)
+    i: int = 0
+    while i < n:
+        cp: int = ord(text[i])
+        if cp < 0x80:
+            out.append(cp)
+        elif cp < 0x800:
+            out.append(0xC0 | (cp >> 6))
+            out.append(0x80 | (cp & 0x3F))
+        elif cp < 0x10000:
+            out.append(0xE0 | (cp >> 12))
+            out.append(0x80 | ((cp >> 6) & 0x3F))
+            out.append(0x80 | (cp & 0x3F))
+        else:
+            out.append(0xF0 | (cp >> 18))
+            out.append(0x80 | ((cp >> 12) & 0x3F))
+            out.append(0x80 | ((cp >> 6) & 0x3F))
+            out.append(0x80 | (cp & 0x3F))
+        i = i + 1
+    return out
+
+def utf8_decode(data: list[int]) -> str:
+    """Strict UTF-8 decoding: overlong forms, surrogates and values above
+    U+10FFFF raise Asn1Error."""
+    parts: list[str] = []
+    n: int = len(data)
+    i: int = 0
+    while i < n:
+        b: int = data[i]
+        if b < 0x80:
+            parts.append(chr(b))
+            i = i + 1
+            continue
+        need: int = 0
+        cp: int = 0
+        low: int = 0
+        if b >= 0xC2 and b <= 0xDF:
+            need = 1
+            cp = b & 0x1F
+            low = 0x80
+        elif b >= 0xE0 and b <= 0xEF:
+            need = 2
+            cp = b & 0x0F
+            low = 0x800
+        elif b >= 0xF0 and b <= 0xF4:
+            need = 3
+            cp = b & 0x07
+            low = 0x10000
+        else:
+            raise Asn1Error("asn1: invalid UTF-8 lead byte")
+        if i + need >= n:
+            raise Asn1Error("asn1: truncated UTF-8 sequence")
+        k: int = 1
+        while k <= need:
+            c: int = data[i + k]
+            if (c & 0xC0) != 0x80:
+                raise Asn1Error("asn1: invalid UTF-8 continuation byte")
+            cp = (cp << 6) | (c & 0x3F)
+            k = k + 1
+        if cp < low or cp > 0x10FFFF or (cp >= 0xD800 and cp <= 0xDFFF):
+            raise Asn1Error("asn1: invalid UTF-8 code point")
+        parts.append(chr(cp))
+        i = i + need + 1
+    return "".join(parts)
+
+def latin1_decode(data: list[int]) -> str:
+    """Each byte becomes the code point of the same value."""
+    parts: list[str] = []
+    for b in data:
+        parts.append(chr(b))
+    return "".join(parts)
+
+def utf16be_decode(data: list[int]) -> str:
+    """Strict UTF-16BE: odd length and unpaired surrogates raise Asn1Error."""
+    n: int = len(data)
+    if n % 2 != 0:
+        raise Asn1Error("asn1: odd length BMPString")
+    parts: list[str] = []
+    i: int = 0
+    while i < n:
+        u: int = data[i] * 256 + data[i + 1]
+        i = i + 2
+        if u >= 0xD800 and u <= 0xDBFF:
+            if i >= n:
+                raise Asn1Error("asn1: unpaired surrogate in BMPString")
+            v: int = data[i] * 256 + data[i + 1]
+            if v < 0xDC00 or v > 0xDFFF:
+                raise Asn1Error("asn1: unpaired surrogate in BMPString")
+            i = i + 2
+            parts.append(chr(0x10000 + ((u - 0xD800) << 10) + (v - 0xDC00)))
+        elif u >= 0xDC00 and u <= 0xDFFF:
+            raise Asn1Error("asn1: unpaired surrogate in BMPString")
+        else:
+            parts.append(chr(u))
+    return "".join(parts)
+
+def utf16be_encode(text: str) -> list[int]:
+    """UTF-16BE bytes of `text`."""
+    out: list[int] = []
+    n: int = len(text)
+    i: int = 0
+    while i < n:
+        cp: int = ord(text[i])
+        if cp >= 0x10000:
+            v: int = cp - 0x10000
+            hi: int = 0xD800 + (v >> 10)
+            lo: int = 0xDC00 + (v & 0x3FF)
+            out.append(hi >> 8)
+            out.append(hi & 0xFF)
+            out.append(lo >> 8)
+            out.append(lo & 0xFF)
+        else:
+            out.append(cp >> 8)
+            out.append(cp & 0xFF)
+        i = i + 1
+    return out

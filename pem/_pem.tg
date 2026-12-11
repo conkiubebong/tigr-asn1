@@ -1,0 +1,362 @@
+"""PEM codec. Ported from Go's encoding/pem (BSD-3-Clause, see LICENSE-UPSTREAM)."""
+
+class PemError(Exception):
+    """Raised for invalid arguments to the encoder, bad base64 text, or when
+    `decode_first_of_type` finds no block."""
+    def __init__(self, msg: str):
+        super().__init__(msg)
+        self.msg = msg
+
+class Block:
+    """One PEM block. `type` is the text of the label ("CERTIFICATE").
+    `header_keys` and `header_values` are the parallel "Key: Value" header
+    lines in file order (a repeated key keeps the last value). `data` holds
+    the decoded bytes, typically a DER structure."""
+    def __init__(self, type: str, header_keys: list[str], header_values: list[str], data: list[int]):
+        self.type = type
+        self.header_keys = header_keys
+        self.header_values = header_values
+        self.data = data
+
+class Decoded:
+    """Result of `decode`: `found` says whether a block was read, `block` is
+    that block (an empty one when not found) and `rest` is the offset in the
+    text where the unread remainder begins (the start offset when nothing was
+    found)."""
+    def __init__(self, found: bool, block: Block, rest: int):
+        self.found = found
+        self.block = block
+        self.rest = rest
+
+_B64: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+def base64_encode(data: list[int]) -> str:
+    """Standard base64 with padding and no line breaks."""
+    out: list[str] = []
+    n: int = len(data)
+    i: int = 0
+    while i + 3 <= n:
+        v: int = data[i] * 65536 + data[i + 1] * 256 + data[i + 2]
+        out.append(_B64[(v >> 18) & 63] + _B64[(v >> 12) & 63] + _B64[(v >> 6) & 63] + _B64[v & 63])
+        i = i + 3
+    if n - i == 1:
+        w: int = data[i] * 65536
+        out.append(_B64[(w >> 18) & 63] + _B64[(w >> 12) & 63] + "==")
+    elif n - i == 2:
+        w2: int = data[i] * 65536 + data[i + 1] * 256
+        out.append(_B64[(w2 >> 18) & 63] + _B64[(w2 >> 12) & 63] + _B64[(w2 >> 6) & 63] + "=")
+    return "".join(out)
+
+def _b64_value(c: int) -> int:
+    if c >= 65 and c <= 90:
+        return c - 65
+    if c >= 97 and c <= 122:
+        return c - 71
+    if c >= 48 and c <= 57:
+        return c + 4
+    if c == 43:
+        return 62
+    if c == 47:
+        return 63
+    return -1
+
+def _b64_decode_codes(d: list[int]) -> list[int]:
+    """Go's base64.StdEncoding.Decode: CR and LF are skipped, padding is
+    required, nothing may follow it. Raises PemError."""
+    out: list[int] = []
+    n: int = len(d)
+    i: int = 0
+    while i < n:
+        q: list[int] = [0, 0, 0, 0]
+        got: int = 0
+        pad: int = 0
+        while got < 4:
+            while i < n and (d[i] == 10 or d[i] == 13):
+                i = i + 1
+            if i >= n:
+                if got == 0:
+                    return out
+                raise PemError("pem: illegal base64 data")
+            c: int = d[i]
+            i = i + 1
+            if c == 61:
+                if got < 2:
+                    raise PemError("pem: illegal base64 data")
+                if got == 2:
+                    while i < n and (d[i] == 10 or d[i] == 13):
+                        i = i + 1
+                    if i >= n or d[i] != 61:
+                        raise PemError("pem: illegal base64 data")
+                    i = i + 1
+                while i < n and (d[i] == 10 or d[i] == 13):
+                    i = i + 1
+                if i < n:
+                    raise PemError("pem: illegal base64 data")
+                pad = 4 - got
+                got = 4
+            else:
+                v: int = _b64_value(c)
+                if v < 0:
+                    raise PemError("pem: illegal base64 data")
+                q[got] = v
+                got = got + 1
+        if pad == 0:
+            word: int = (q[0] << 18) | (q[1] << 12) | (q[2] << 6) | q[3]
+            out.append((word >> 16) & 255)
+            out.append((word >> 8) & 255)
+            out.append(word & 255)
+        elif pad == 1:
+            word1: int = (q[0] << 18) | (q[1] << 12) | (q[2] << 6)
+            out.append((word1 >> 16) & 255)
+            out.append((word1 >> 8) & 255)
+        else:
+            word2: int = (q[0] << 18) | (q[1] << 12)
+            out.append((word2 >> 16) & 255)
+    return out
+
+def base64_decode(text: str) -> list[int]:
+    """Decode standard padded base64; CR and LF are ignored, anything else
+    outside the alphabet raises PemError."""
+    d: list[int] = []
+    for i in range(len(text)):
+        d.append(ord(text[i]))
+    return _b64_decode_codes(d)
+
+def _codes(text: str) -> list[int]:
+    d: list[int] = []
+    for i in range(len(text)):
+        d.append(ord(text[i]))
+    return d
+
+def _text(d: list[int], a: int, b: int) -> str:
+    parts: list[str] = []
+    for i in range(a, b):
+        parts.append(chr(d[i]))
+    return "".join(parts)
+
+def _pat(s: str) -> list[int]:
+    return _codes(s)
+
+def _index_of(d: list[int], pat: list[int], start: int, end: int) -> int:
+    m: int = len(pat)
+    i: int = start
+    while i + m <= end:
+        k: int = 0
+        while k < m and d[i + k] == pat[k]:
+            k = k + 1
+        if k == m:
+            return i
+        i = i + 1
+    return -1
+
+def _last_index_of(d: list[int], pat: list[int], start: int, end: int) -> int:
+    m: int = len(pat)
+    i: int = end - m
+    while i >= start:
+        k: int = 0
+        while k < m and d[i + k] == pat[k]:
+            k = k + 1
+        if k == m:
+            return i
+        i = i - 1
+    return -1
+
+def _line(d: list[int], pos: int) -> list[int]:
+    """Go getLine: [line_end, next] where the line excludes the newline, an
+    optional CR before it and trailing spaces and tabs."""
+    n: int = len(d)
+    i: int = pos
+    while i < n and d[i] != 10:
+        i = i + 1
+    j: int = i
+    if i < n:
+        j = i + 1
+        if i > pos and d[i - 1] == 13:
+            i = i - 1
+    while i > pos and (d[i - 1] == 32 or d[i - 1] == 9):
+        i = i - 1
+    return [i, j]
+
+def _is_space(c: int) -> bool:
+    return c == 32 or (c >= 9 and c <= 13)
+
+def _trim_text(d: list[int], a: int, b: int) -> str:
+    while a < b and _is_space(d[a]):
+        a = a + 1
+    while b > a and _is_space(d[b - 1]):
+        b = b - 1
+    return _text(d, a, b)
+
+def _set_header(keys: list[str], values: list[str], key: str, value: str) -> None:
+    for i in range(len(keys)):
+        if keys[i] == key:
+            values[i] = value
+            return
+    keys.append(key)
+    values.append(value)
+
+def _decode_codes(d: list[int], start: int) -> Decoded:
+    n: int = len(d)
+    end_marker: list[int] = _pat("\n-----END ")
+    begin_marker: list[int] = _pat("-----BEGIN ")
+    dashes: list[int] = _pat("-----")
+    rest: int = start
+    ets: int = 0
+    empty: Block = Block("", [], [], [])
+    while True:
+        if ets < 0 or ets > n - rest:
+            return Decoded(False, empty, start)
+        rest = rest + ets
+        found_end: int = _index_of(d, end_marker, rest, n)
+        if found_end < 0:
+            return Decoded(False, empty, start)
+        end_index: int = found_end - rest
+        ets = end_index + 10
+        found_begin: int = _last_index_of(d, begin_marker, rest, rest + end_index)
+        begin_index: int = -1
+        if found_begin >= 0:
+            begin_index = found_begin - rest
+        if begin_index < 0 or (begin_index > 0 and d[rest + begin_index - 1] != 10):
+            continue
+        adv: int = begin_index + 11
+        rest = rest + adv
+        end_index = end_index - adv
+        ets = ets - adv
+        ln: list[int] = _line(d, rest)
+        type_end: int = ln[0]
+        type_start: int = rest
+        consumed: int = ln[1] - rest
+        rest = ln[1]
+        end_index = end_index - consumed
+        ets = ets - consumed
+        if type_end - type_start < 5 or _index_of(d, dashes, type_end - 5, type_end) != type_end - 5:
+            continue
+        type_end = type_end - 5
+        keys: list[str] = []
+        values: list[str] = []
+        while True:
+            if rest >= n:
+                return Decoded(False, empty, start)
+            hl: list[int] = _line(d, rest)
+            colon: int = -1
+            for q in range(rest, hl[0]):
+                if d[q] == 58:
+                    colon = q
+                    break
+            if colon < 0:
+                break
+            _set_header(keys, values, _trim_text(d, rest, colon), _trim_text(d, colon + 1, hl[0]))
+            consumed = hl[1] - rest
+            rest = hl[1]
+            end_index = end_index - consumed
+            ets = ets - consumed
+        if len(keys) > 0 and end_index < 0:
+            continue
+        type_len: int = type_end - type_start
+        trailer_len: int = type_len + 5
+        if ets < 0 or n - (rest + ets) < trailer_len:
+            continue
+        trailer: int = rest + ets
+        same: bool = True
+        for k in range(type_len):
+            if d[trailer + k] != d[type_start + k]:
+                same = False
+                break
+        if not same:
+            continue
+        if _index_of(d, dashes, trailer + type_len, trailer + trailer_len) != trailer + type_len:
+            continue
+        tail: list[int] = _line(d, trailer + trailer_len)
+        if tail[0] != trailer + trailer_len:
+            continue
+        data: list[int] = []
+        if end_index > 0:
+            body: list[int] = []
+            for q2 in range(rest, rest + end_index):
+                if d[q2] != 32 and d[q2] != 9:
+                    body.append(d[q2])
+            try:
+                data = _b64_decode_codes(body)
+            except PemError as e:
+                continue
+        after: int = rest + end_index + 9
+        if after < 0:
+            after = 0
+        nxt: list[int] = _line(d, after)
+        return Decoded(True, Block(_text(d, type_start, type_end), keys, values, data), nxt[1])
+    return Decoded(False, empty, start)
+
+def decode(data: list[int], start: int = 0) -> Decoded:
+    """Find the next PEM block at or after byte offset `start` of `data`
+    (the raw bytes of a file). Type and header text are returned one
+    character per byte (Latin-1)."""
+    return _decode_codes(data, start)
+
+def decode_text(text: str, start: int = 0) -> Decoded:
+    """Like `decode` for a str; `start` and `rest` count characters."""
+    return _decode_codes(_codes(text), start)
+
+def decode_all(data: list[int]) -> list[Block]:
+    """Every block of `data` in order."""
+    out: list[Block] = []
+    pos: int = 0
+    while True:
+        r: Decoded = _decode_codes(data, pos)
+        if not r.found:
+            break
+        out.append(r.block)
+        pos = r.rest
+    return out
+
+def decode_all_text(text: str) -> list[Block]:
+    """Every block of `text` in order."""
+    return decode_all(_codes(text))
+def decode_first_of_type(data: list[int], type: str) -> list[int]:
+    """Bytes of the first block labelled `type`. Raises PemError if none."""
+    for b in decode_all(data):
+        if b.type == type:
+            return b.data
+    raise PemError("pem: no " + type + " block found")
+
+def _header_order(keys: list[str]) -> list[str]:
+    rest: list[str] = []
+    for k in keys:
+        if k != "Proc-Type":
+            pos: int = len(rest)
+            while pos > 0 and k < rest[pos - 1]:
+                pos = pos - 1
+            rest.insert(pos, k)
+    return rest
+
+def encode(block: Block) -> str:
+    """PEM text of `block`: the Proc-Type header first, other headers sorted
+    by key, then the data in 64 character base64 lines, every line ending in
+    LF. Raises PemError if a header key contains a colon."""
+    parts: list[str] = []
+    for k in block.header_keys:
+        if ":" in k:
+            raise PemError("pem: cannot encode a header key that contains a colon")
+    parts.append("-----BEGIN " + block.type + "-----\n")
+    if len(block.header_keys) > 0:
+        for i in range(len(block.header_keys)):
+            if block.header_keys[i] == "Proc-Type":
+                parts.append("Proc-Type: " + block.header_values[i] + "\n")
+        for k2 in _header_order(block.header_keys):
+            for j in range(len(block.header_keys)):
+                if block.header_keys[j] == k2:
+                    parts.append(k2 + ": " + block.header_values[j] + "\n")
+        parts.append("\n")
+    b64: str = base64_encode(block.data)
+    p: int = 0
+    while p < len(b64):
+        q: int = p + 64
+        if q > len(b64):
+            q = len(b64)
+        parts.append(b64[p:q] + "\n")
+        p = q
+    parts.append("-----END " + block.type + "-----\n")
+    return "".join(parts)
+
+def encode_data(type: str, data: list[int]) -> str:
+    """PEM text of `data` with label `type` and no headers."""
+    return encode(Block(type, [], [], data))
