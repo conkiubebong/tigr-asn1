@@ -1,4 +1,4 @@
-"""PEM codec. Ported from Go's encoding/pem (BSD-3-Clause, see LICENSE-UPSTREAM)."""
+"""PEM codec. Ported from Go's encoding/pem (BSD-3-Clause, see asn1/LICENSE-UPSTREAM)."""
 
 class PemError(Exception):
     """Raised for invalid arguments to the encoder, bad base64 text, or when

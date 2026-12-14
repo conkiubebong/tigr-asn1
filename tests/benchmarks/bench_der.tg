@@ -1,6 +1,6 @@
 """Throughput of the DER reader and writer.
 
-Run natively: daomai build tests/bench_der.tg --path . --release -o bench_der.exe
+Run natively: daomai build tests/benchmarks/bench_der.tg --path . --release -o bench_der.exe
 """
 
 import time

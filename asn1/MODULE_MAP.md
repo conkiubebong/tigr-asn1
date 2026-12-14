@@ -24,6 +24,13 @@ Distribution `tigr-asn1` exposes `import asn1` and `import pem`.
 | `pem/_pem.tg` | `Block`, `Decoded`, `PemError`, decode, encode, base64 |
 | `tests/golden/` | Go generators and their recorded output |
 
+## Documentation, tests and benchmarks
+
+Paths above are relative to the repository root.
+
+- `asn1/docs/`: user documentation; [index](docs/README.md).
+- `tests/`: run `tests/run_tests.ps1`; the benchmark is in `tests/benchmarks/`.
+
 ## Dependencies
 
 - No dependencies on other Tigr modules.
