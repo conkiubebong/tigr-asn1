@@ -2,7 +2,7 @@
 
 ## Capabilities
 
-Distribution `tigr-asn1` exposes `import asn1` and `import pem`.
+Distribution `tigr_asn1` exposes `import asn1` and `import pem`.
 
 | Capability | Public API | Verified targets |
 | --- | --- | --- |

@@ -1,5 +1,5 @@
 {
-  "name": "tigr-asn1",
+  "name": "tigr_asn1",
   "description": "ASN.1 DER reader and writer, OIDs, times, and PEM encode/decode.",
   "latest": "v0.1.0",
   "versions": {

@@ -1,4 +1,4 @@
-# tigr-asn1 documentation
+# tigr_asn1 documentation
 
 - [Reading DER](reading.md): walking a structure and decoding values.
 - [Writing DER](writing.md): building encodings.

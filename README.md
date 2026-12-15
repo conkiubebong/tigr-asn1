@@ -1,11 +1,11 @@
-# tigr-asn1
+# tigr_asn1
 
 ASN.1 DER reader and writer for the types X.509 and PKCS use, plus PEM encode and decode, written in Tigr with no dependencies. Tested on Windows x64 and Linux x64.
 
 ## Install
 
 ```sh
-daomai install tigr-asn1
+daomai install tigr_asn1
 ```
 
 ## Quick start
