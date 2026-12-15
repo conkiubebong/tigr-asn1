@@ -1,6 +1,10 @@
 {
   "name": "tigr_asn1",
   "description": "ASN.1 DER reader and writer, OIDs, times, and PEM encode/decode.",
+  "summary": "ASN.1 DER reader and writer for X.509/PKCS types (OIDs, times) plus PEM encode and decode, with no dependencies.",
+  "domain": "encoding",
+  "use_when": "Parse or build DER structures, OIDs and PEM blocks such as certificates and keys; not a full X.509 validator.",
+  "keywords": ["asn.1", "der", "pem", "oid", "x.509", "pkcs", "certificate", "tlv"],
   "latest": "v0.2.0",
   "versions": {
     "v0.1.0": {
