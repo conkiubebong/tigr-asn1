@@ -1,12 +1,18 @@
 {
   "name": "tigr_asn1",
   "description": "ASN.1 DER reader and writer, OIDs, times, and PEM encode/decode.",
-  "latest": "v0.1.0",
+  "latest": "v0.2.0",
   "versions": {
     "v0.1.0": {
       "url": "https://github.com/conkiubebong/tigr-asn1/releases/download/v0.1.0/tigr-asn1-v0.1.0.zip",
       "sha256": "65b19d5c6d73ef3d085b1e5a9b736b66cc44c452ec27e316c72f0e814126ffb4",
       "date": "2026-12-12",
+      "dependencies": {}
+    },
+    "v0.2.0": {
+      "url": "https://github.com/conkiubebong/tigr_asn1/releases/download/v0.2.0/tigr_asn1-v0.2.0.zip",
+      "sha256": "51126524ce92beec6b596a0b6918825b3d5a9f55dfc396d17d2b3ec0ac33ece3",
+      "date": "2026-12-15",
       "dependencies": {}
     }
   },
@@ -15,7 +21,6 @@
     "pem"
   ],
   "verified_targets": [
-    "windows-x64",
-    "linux-x64"
+    "windows-x64"
   ]
 }
